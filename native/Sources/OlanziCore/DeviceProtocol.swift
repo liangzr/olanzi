@@ -109,6 +109,9 @@ public enum DeviceProtocol {
     }
 
     public static func parseEntries(_ frame: [UInt8]) throws -> [[UInt8]] {
+        // Some firmware replies with flag 0 and count 0 for a slot that was never written
+        // (same all-zero "unconfigured" pattern as `01 06 31 01`); report it as no entries.
+        if frame.count >= 7, frame[5] == 0, frame[6] == 0 { return [] }
         guard frame.count >= 7, frame[5] == 1 else { throw DeviceProtocolError.invalidEntries }
         let count = Int(frame[6])
         guard count <= 24, 7 + count * 2 <= frame.count else { throw DeviceProtocolError.invalidEntries }

@@ -36,6 +36,14 @@ final class ProtocolTests: XCTestCase {
         XCTAssertThrowsError(try DeviceProtocol.parseEntries([0x81, 6, 0x50, 0x11, 0, 1, 25]))
     }
 
+    func testUnwrittenSlotReplyParsesAsEmptyNotError() throws {
+        // Observed on real AU05 firmware: a never-written slot reads back all zeros.
+        // Treating it as an error blocked the whole key page from loading.
+        let frame: [UInt8] = [0x81, 6, 0x50, 0x11, 0] + Array(repeating: 0, count: 51)
+        XCTAssertEqual(try DeviceProtocol.parseEntries(frame), [])
+        XCTAssertThrowsError(try DeviceProtocol.parseEntries([0x81, 6, 0x50, 0x11, 0, 0, 1, 2, 0x28]))
+    }
+
     func testWritesRestrictedToSixControlsAndKnownSingleKeyboardEntries() throws {
         XCTAssertEqual(try DeviceProtocol.writeRequest(index: 0, entries: [[2, 0x01]]),
                        [1, 6, 0x50, 4, 0, 1, 1, 2, 1])
