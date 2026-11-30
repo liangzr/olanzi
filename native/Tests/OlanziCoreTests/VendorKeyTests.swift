@@ -36,6 +36,41 @@ final class VendorKeyTests: XCTestCase {
         }
     }
 
+    func testHeldLongPressBackspaceAutoRepeatsButTapsAndModifiersDoNot() {
+        // Synthetic key-downs get no macOS auto-repeat, so "hold" on Backspace deleted only one
+        // character. Holding must keep deleting; a tap or a held modifier must never repeat.
+        for (code, shouldRepeat) in [(UInt8(0x2A), true), (UInt8(0xE1), false)] {
+            var time = 0.0
+            var repeats = 0
+            var configuration = HostKeymap.defaultKeymap
+            configuration.controls[2].press = [KeyEntry(code: 0x2A)]
+            configuration.controls[2].longPress = [KeyEntry(code: code)]
+            configuration.controls[2].longPressBehavior = .hold
+            let bridge = VendorKeyBridge(permissions: { (true, true) }, now: { time },
+                                         repeatTiming: { (0.3, 0.05) },
+                                         emitRepeat: { entries, _ in
+                XCTAssertEqual(entries, [KeyEntry(code: code)])
+                repeats += 1
+            }, emit: { _, _, _ in })
+            bridge.synchronize(configuration: configuration, connected: true, online: true)
+
+            bridge.receive(VendorKeyEvent(index: 2, pressed: true))
+            time = 0.05
+            bridge.receive(VendorKeyEvent(index: 2, pressed: false))
+            for step in 1...40 { time = 0.05 + Double(step) * 0.05; bridge.pump() }
+            XCTAssertEqual(repeats, 0, "a tap must not auto-repeat")
+
+            time = 10
+            bridge.receive(VendorKeyEvent(index: 2, pressed: true))
+            for step in 1...60 { time = 10 + Double(step) * 0.05; bridge.pump() }
+            let whileHeld = repeats
+            if shouldRepeat { XCTAssertGreaterThan(whileHeld, 20) } else { XCTAssertEqual(whileHeld, 0) }
+            bridge.receive(VendorKeyEvent(index: 2, pressed: false))
+            for step in 1...20 { time = 13 + Double(step) * 0.05; bridge.pump() }
+            XCTAssertEqual(repeats, whileHeld, "repeat must stop on release")
+        }
+    }
+
     func testFnMonitorIsPreparedBeforeInputAndFailureStopsBridgeUntilRecovery() {
         var monitorReady = false
         var time: TimeInterval = 0

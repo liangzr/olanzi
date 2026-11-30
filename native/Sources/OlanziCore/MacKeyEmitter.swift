@@ -130,6 +130,34 @@ public final class MacKeyEmitter {
         return events.count
     }
 
+    /// Synthetic key-downs are never auto-repeated by macOS, so a held AU05 key must post its own
+    /// repeat key-downs (autorepeat field = 1). Only non-modifier, non-Caps-Lock keys repeat.
+    public func emitRepeat(entries: [KeyEntry], heldModifiers: CGEventFlags) throws {
+        let keys = try Self.validatedCodes(entries).filter { Self.modifierFlags(forCode: $0).isEmpty && $0 != 0x39 }
+        guard !keys.isEmpty else { return }
+        if source == nil { source = sourceFactory() }
+        guard let source else { throw MacKeyEmitterError.sourceUnavailable }
+        var flags = hardwareFlags().union(heldModifiers)
+        if let capsLock { if capsLock { flags.insert(.maskAlphaShift) } else { flags.remove(.maskAlphaShift) } }
+        for code in keys {
+            guard let virtualKey = Self.virtualKey(for: code),
+                  let event = eventFactory(source, virtualKey, true) else {
+                throw MacKeyEmitterError.eventUnavailable(code)
+            }
+            var keyFlags = flags
+            if Self.functionVirtualKeys.contains(virtualKey) { keyFlags.insert(.maskSecondaryFn) }
+            event.type = .keyDown
+            event.flags = keyFlags
+            event.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+            try post(event)
+        }
+    }
+
+    /// True when holding these entries should auto-repeat like a physical keyboard key.
+    static func repeats(_ entries: [KeyEntry]) -> Bool {
+        entries.contains { $0.type == 2 && $0.code != 0 && $0.code != 0x39 && modifierFlags(forCode: $0.code).isEmpty }
+    }
+
     public static func validate(entries: [KeyEntry]) throws { _ = try validatedCodes(entries) }
 
     private static let functionVirtualKeys: Set<CGKeyCode> = [

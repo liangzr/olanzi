@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import OSLog
@@ -18,6 +19,10 @@ final class VendorKeyBridge {
     private let request: () -> Void
     private let prepare: () throws -> Void
     private let emit: ([KeyEntry], Bool, CGEventFlags) throws -> Void
+    private let emitRepeat: ([KeyEntry], CGEventFlags) throws -> Void
+    private let repeatTiming: () -> (delay: TimeInterval, interval: TimeInterval)
+    /// Next auto-repeat time per held physical control; macros never repeat.
+    private var nextRepeat: [Int: TimeInterval] = [:]
     private let now: () -> TimeInterval
     private let log = Logger(subsystem: "com.mrcroxx.olanzi", category: "device-input")
 
@@ -26,6 +31,7 @@ final class VendorKeyBridge {
         let emitter = MacKeyEmitter()
         self.init(permissions: { access.permissions() }, request: { access.requestPermissions() },
                   prepare: { try emitter.prepareFnMonitoring() },
+                  emitRepeat: { try emitter.emitRepeat(entries: $0, heldModifiers: $1) },
                   emit: { try emitter.emit(entries: $0, pressed: $1, heldModifiers: $2) })
     }
 
@@ -34,6 +40,11 @@ final class VendorKeyBridge {
          prepare: @escaping () throws -> Void = {},
          now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          launcher: ApplicationLauncher = .native,
+         repeatTiming: @escaping () -> (delay: TimeInterval, interval: TimeInterval) = {
+             // Follow the user's System Settings key repeat delay and rate.
+             (NSEvent.keyRepeatDelay, max(NSEvent.keyRepeatInterval, 0.015))
+         },
+         emitRepeat: @escaping ([KeyEntry], CGEventFlags) throws -> Void = { _, _ in },
          emit: @escaping ([KeyEntry], Bool, CGEventFlags) throws -> Void) {
         self.actions = HostActionRunner(launcher: launcher)
         self.permissions = permissions
@@ -41,6 +52,8 @@ final class VendorKeyBridge {
         self.prepare = prepare
         self.now = now
         self.emit = emit
+        self.emitRepeat = emitRepeat
+        self.repeatTiming = repeatTiming
     }
 
     func synchronize(configuration: HostKeymap?, connected: Bool, online: Bool?) {
@@ -93,6 +106,7 @@ final class VendorKeyBridge {
         } else {
             process(router.advance(to: now()))
             pumpActions()
+            pumpRepeats()
         }
         // 权限提示独立于设备和配置状态，初始化失败时也必须让用户看到授权入口。
         if !granted {
@@ -170,6 +184,9 @@ final class VendorKeyBridge {
         do {
             try emit(fresh, true, MacKeyEmitter.modifierFlags(for: others))
             status.events += 1
+            if (0..<6).contains(index), MacKeyEmitter.repeats(unique) {
+                nextRepeat[index] = now() + repeatTiming().delay
+            }
         } catch {
             try? release(index: index)
             throw error
@@ -188,7 +205,24 @@ final class VendorKeyBridge {
         }
         pendingReleases.remove(index)
         held.removeValue(forKey: index)
+        nextRepeat.removeValue(forKey: index)
         status.events += 1
+    }
+
+    /// Repeats only keys still held after their gesture fired, so taps and bursts never repeat.
+    private func pumpRepeats() {
+        let time = now()
+        for (index, deadline) in nextRepeat.sorted(by: { $0.key < $1.key }) where time >= deadline {
+            guard let entries = held[index] else { nextRepeat.removeValue(forKey: index); continue }
+            let others = held.filter { $0.key != index }.values.flatMap { $0 }
+            do {
+                try emitRepeat(entries, MacKeyEmitter.modifierFlags(for: entries + others))
+                nextRepeat[index] = time + repeatTiming().interval
+            } catch {
+                fault = error.localizedDescription
+                nextRepeat.removeValue(forKey: index)
+            }
+        }
     }
 
     private func retryReleases() {
