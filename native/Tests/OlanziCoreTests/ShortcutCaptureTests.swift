@@ -7,11 +7,12 @@ final class ShortcutCaptureTests: XCTestCase {
         try ShortcutCapture.entries(keyCode: key, flags: flags.rawValue)
     }
 
-    func testFourModifiersUseCanonicalOrderAndLeftSideOnly() throws {
+    func testFourModifiersUseCanonicalOrderAndKeepTheReportedSide() throws {
+        // 0x2014 = right Control, right Shift, right Command; Option has no device bit -> left.
         let flags: CGEventFlags = [.maskCommand, .maskShift, .maskControl, .maskAlternate,
                                   CGEventFlags(rawValue: 0x2014)]
         let entries = try capture(0, flags)
-        XCTAssertEqual(entries.map(\.code), [0xE0, 0xE2, 0xE1, 0xE3, 0x04])
+        XCTAssertEqual(entries.map(\.code), [0xE4, 0xE2, 0xE5, 0xE7, 0x04])
         XCTAssertTrue(entries.allSatisfy { $0.type == 2 })
         XCTAssertEqual(Set(entries.map(\.code)).count, entries.count)
     }
@@ -134,6 +135,26 @@ final class ShortcutCaptureTests: XCTestCase {
         try session.receiveFlagsChanged(keyCode: 60, flags: 0)
         XCTAssertTrue(session.isComplete)
         XCTAssertEqual(session.candidate.map(\.code), [0xE1, 0xE3])
+    }
+
+    /// Apps such as Qwen IME bind "right Option + right Shift"; recording must keep the side
+    /// reported by the event's device bits, otherwise the replayed shortcut never matches.
+    func testRightSideModifiersKeepTheirSideWhenDeviceBitsArePresent() throws {
+        var session = ShortcutRecordingSession()
+        let rightOption = CGEventFlags.maskAlternate.rawValue | 0x40
+        let rightBoth = rightOption | CGEventFlags.maskShift.rawValue | 0x04
+        try session.receiveFlagsChanged(keyCode: 61, flags: rightOption)
+        try session.receiveFlagsChanged(keyCode: 60, flags: rightBoth)
+        try session.receiveFlagsChanged(keyCode: 61, flags: CGEventFlags.maskShift.rawValue | 0x04)
+        XCTAssertFalse(session.isComplete)
+        try session.receiveFlagsChanged(keyCode: 60, flags: 0)
+        XCTAssertTrue(session.isComplete)
+        XCTAssertEqual(session.candidate.map(\.code), [0xE6, 0xE5])
+
+        let leftShiftRightCommand = CGEventFlags.maskShift.rawValue | 0x02
+            | CGEventFlags.maskCommand.rawValue | 0x10
+        XCTAssertEqual(try capture(0, CGEventFlags(rawValue: leftShiftRightCommand)).map(\.code),
+                       [0xE1, 0xE7, 0x04])
     }
 
     func testFlagsChangedWithUnspecifiedKeyCodeUsesModifierMetadata() throws {

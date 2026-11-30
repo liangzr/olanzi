@@ -31,7 +31,7 @@ public struct ShortcutRecordingSession {
             + primaryOrder.map { KeyEntry(code: $0) }
     }
 
-    private static let modifierOrder: [UInt8] = [0xE0, 0xE2, 0xE1, 0xE3, 1]
+    private static let modifierOrder: [UInt8] = [0xE0, 0xE4, 0xE2, 0xE6, 0xE1, 0xE5, 0xE3, 0xE7, 1]
     private var recordedModifiers = Set<UInt8>()
     private var heldModifiers = Set<UInt8>()
     private var heldKeys = Set<UInt16>()
@@ -80,7 +80,11 @@ public struct ShortcutRecordingSession {
         guard !isComplete else { return }
         var next = self
         next.heldKeys.formIntersection(pressedKeyCodes)
-        next.heldModifiers.formIntersection(Self.modifiers(in: flags))
+        // Polled flags may lack the left/right device bits, so only drop a held modifier
+        // once its whole family (e.g. any Shift) is released.
+        next.heldModifiers = next.heldModifiers.filter {
+            flags & ShortcutCapture.familyFlag(for: $0).rawValue != 0
+        }
         if next.fnHeld, !pressedKeyCodes.contains(63) { next.fnHeld = false }
         try accept(next)
     }
@@ -91,10 +95,7 @@ public struct ShortcutRecordingSession {
     }
 
     private static func modifiers(in flags: UInt64) -> Set<UInt8> {
-        let modifiers: [(CGEventFlags, UInt8)] = [
-            (.maskControl, 0xE0), (.maskAlternate, 0xE2), (.maskShift, 0xE1), (.maskCommand, 0xE3)
-        ]
-        return Set(modifiers.compactMap { flag, usage in flags & flag.rawValue != 0 ? usage : nil })
+        Set(ShortcutCapture.modifierUsages(in: flags))
     }
 
     private mutating func accept(_ next: Self) throws {
@@ -107,20 +108,38 @@ public struct ShortcutRecordingSession {
 
 /// 只解析调用者提供的单次键盘事件，不监听键盘、不发送事件，也不更改配置。
 public enum ShortcutCapture {
-    /// 规范顺序为 Control、Option、Shift、Command、主键；左右修饰键统一保存为左侧。
+    /// 规范顺序为 Control、Option、Shift、Command、主键；左右修饰键按事件中的设备位区分，缺失时记为左侧。
     /// function 位也用于 F 键和导航键的类别标记，因此不能将其直接录成物理 Fn。
     public static func entries(keyCode: UInt16, flags: UInt64) throws -> [KeyEntry] {
         guard !modifierVirtualKeys.contains(keyCode) else { throw ShortcutCaptureError.modifierOnly }
         guard let primary = primaryUsage[keyCode] else { throw ShortcutCaptureError.unsupportedKey(keyCode) }
-        let modifiers: [(CGEventFlags, UInt8)] = [
-            (.maskControl, 0xE0), (.maskAlternate, 0xE2), (.maskShift, 0xE1), (.maskCommand, 0xE3)
-        ]
-        var entries = modifiers.compactMap { flag, usage in
-            flags & flag.rawValue != 0 ? KeyEntry(code: usage) : nil
-        }
+        var entries = modifierUsages(in: flags).map { KeyEntry(code: $0) }
         entries.append(KeyEntry(code: primary))
         try MacKeyEmitter.validate(entries: entries)
         return entries
+    }
+
+    /// (family flag, left usage, left device bit, right usage, right device bit), in canonical order.
+    /// Device bits are the NX_DEVICE*KEYMASK values macOS keeps in the low bits of event flags.
+    private static let modifierSides: [(CGEventFlags, UInt8, UInt64, UInt8, UInt64)] = [
+        (.maskControl, 0xE0, 0x0001, 0xE4, 0x2000),
+        (.maskAlternate, 0xE2, 0x0020, 0xE6, 0x0040),
+        (.maskShift, 0xE1, 0x0002, 0xE5, 0x0004),
+        (.maskCommand, 0xE3, 0x0008, 0xE7, 0x0010),
+    ]
+
+    /// Left/right-specific modifier usages held in `flags`. When a family flag is set without
+    /// any device bit (synthetic or aggregated events), fall back to the left-side usage.
+    static func modifierUsages(in flags: UInt64) -> [UInt8] {
+        modifierSides.flatMap { family, left, leftBit, right, rightBit -> [UInt8] in
+            guard flags & family.rawValue != 0 else { return [] }
+            let sides = (flags & leftBit != 0 ? [left] : []) + (flags & rightBit != 0 ? [right] : [])
+            return sides.isEmpty ? [left] : sides
+        }
+    }
+
+    static func familyFlag(for usage: UInt8) -> CGEventFlags {
+        modifierSides.first { $0.1 == usage || $0.3 == usage }?.0 ?? []
     }
 
     // Caps Lock 和 Fn 由已有选择器分配；仅按这些键不构成录制的快捷键。
